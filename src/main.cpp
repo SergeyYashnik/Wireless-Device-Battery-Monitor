@@ -73,6 +73,7 @@ enum MenuId : UINT {
     ID_CLEAR_ALL_HISTORY, ID_RESET_ALERT_OVERRIDES,  // "Default battery alert" and "Clear all battery history"
     ID_PLACE_AUTO, ID_PLACE_TOP, ID_PLACE_TRAY, ID_PLACE_BOTTOM,  // "Position on a vertical taskbar"
     ID_STYLE_ICON, ID_STYLE_COMPACT_PERCENT, ID_STYLE_COMPACT_BAR, ID_STYLE_RING, ID_STYLE_TRAY_ICON, ID_STYLE_TRAY_PERCENT,  // "Battery style"
+    ID_STYLE_TRAY_PAIR, ID_STYLE_TRAY_OVER_NUMBER, ID_STYLE_TRAY_OVER_BAR,  // the fork's tray looks
     ID_POSITION_FIRST = 700,  // "Position on the taskbar": ID_POSITION_FIRST + 0..5, then the custom value
     ID_POLL_FIRST = 500,  // "Check battery every": ID_POLL_FIRST + 0..7
     ID_LIMIT_OFF = 600, ID_LIMIT_FIRST,  // "Notify when charged to": off, then alerts::kChargeLimits
@@ -123,6 +124,11 @@ bool g_shortRuntimeAlert = true;  // "charge today" notification when the time-t
 bool g_hoverChart = true;      // 24-hour chart in the card shown when the mouse rests on a device
 bool g_animateCharging = false;  // charging icons fill in a loop on the taskbar (menu option, PR #2463)
 bool g_trayDeviceIcons = false;  // tray icons show the device symbol + level bar instead of the number (PR #1632)
+// How each device is drawn in the tray. Percent and DeviceIcon are the original two (g_trayDeviceIcons);
+// Pair: two icons per device, its symbol and then its number; OverNumber: the symbol with the number under
+// it in one icon; OverBar: the symbol with a white Windows 11 style battery under it in one icon.
+enum class TrayLook { Percent = 0, DeviceIcon = 1, Pair = 2, OverNumber = 3, OverBar = 4 };
+TrayLook g_trayLook = TrayLook::Percent;
 bool g_runtimeWidget = false;  // optionally show estimated remaining hours instead of % in taskbar widget
 std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all", "main" or one monitor id
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
@@ -168,6 +174,9 @@ struct TrayEntry {
     charge::Tracker charge;    // readings of the current charge, for "full in ~40 min"
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
     HICON icon = nullptr;
+    UINT uid2 = 0;           // TrayLook::Pair: the second icon (the number) of this device
+    bool added2 = false;
+    HICON icon2 = nullptr;
     ChargeRecord chargeRecord;  // battery tracking (PR #3648)
     bool chargeLoaded = false;
 };
@@ -715,6 +724,215 @@ HICON IconFor(int pct, bool charging, bool dim, Accent accent, wchar_t glyph = 0
     return RenderIcon(t, pct, text, bar, dim);
 }
 
+// ---- the fork's tray looks: device symbol and number as two icons, or stacked in one -------------
+
+int TrayIconSize() {
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    UINT dpi = taskbar ? GetDpiForWindow(taskbar) : 0;
+    return GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : GetDpiForSystem());
+}
+
+const wchar_t* SymbolFace() {  // Segoe Fluent Icons on Windows 11, MDL2 Assets on Windows 10 (as the strip)
+    static const wchar_t* face = [] {
+        HDC probeDc = CreateCompatibleDC(nullptr);
+        HFONT probe = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                  CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
+        HGDIOBJ old = SelectObject(probeDc, probe);
+        wchar_t actual[LF_FACESIZE] = {};
+        GetTextFaceW(probeDc, LF_FACESIZE, actual);
+        SelectObject(probeDc, old);
+        DeleteObject(probe);
+        DeleteDC(probeDc);
+        return _wcsicmp(actual, L"Segoe Fluent Icons") == 0 ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+    }();
+    return face;
+}
+
+// Coverage (0..255) of `text` drawn as large as fits in maxW x maxH: a device symbol (regular weight,
+// symbol font) or digits (Segoe UI semibold). GDI draws white on black; the brightness is the coverage.
+struct TextMask { int w = 0, h = 0; std::vector<BYTE> a; };
+TextMask FitText(const std::wstring& text, bool symbol, int maxW, int maxH) {
+    TextMask m;
+    if (maxW <= 0 || maxH <= 0 || text.empty()) return m;
+    const int W = maxW * 3 + 8, H = maxH * 3 + 8;
+    HDC dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    auto* p = static_cast<DWORD*>(bits);
+    for (int fh = maxH * 2; fh >= 5; fh--) {
+        HFONT f = CreateFontW(-fh, 0, 0, 0, symbol ? FW_NORMAL : FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, symbol ? SymbolFace() : L"Segoe UI");
+        HGDIOBJ oldF = SelectObject(dc, f);
+        // Three digits ("100") set a pixel tighter, as the original tray number does, so they stay close in
+        // size to two.
+        SetTextCharacterExtra(dc, !symbol && text.size() >= 3 ? -1 : 0);
+        memset(bits, 0, (size_t)W * H * 4);
+        TextOutW(dc, 2, 0, text.c_str(), (int)text.size());
+        GdiFlush();
+        SelectObject(dc, oldF);
+        DeleteObject(f);
+        int x0 = W, y0 = H, x1 = -1, y1 = -1;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                if (p[y * W + x] & 0xFF) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+        if (x1 < 0) break;
+        if (x1 - x0 + 1 <= maxW && y1 - y0 + 1 <= maxH) {
+            m.w = x1 - x0 + 1;
+            m.h = y1 - y0 + 1;
+            m.a.resize((size_t)m.w * m.h);
+            for (int y = 0; y < m.h; y++)
+                for (int x = 0; x < m.w; x++) m.a[(size_t)y * m.w + x] = (BYTE)(p[(y0 + y) * W + (x0 + x)] & 0xFF);
+            break;
+        }
+    }
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return m;
+}
+
+// An S x S icon being drawn: straight-alpha pixels, combined with "over".
+struct TrayCanvas {
+    int S;
+    int alphaScale;
+    std::vector<float> a, r, g, b;  // premultiplied while drawing
+    TrayCanvas(int s, bool dim) : S(s), alphaScale(dim ? 140 : 255), a(s * s), r(s * s), g(s * s), b(s * s) {}
+    void Put(int x, int y, Rgb c, float cover) {  // cover 0..1
+        if (x < 0 || y < 0 || x >= S || y >= S || cover <= 0) return;
+        float al = std::min(1.f, cover) * alphaScale / 255.f;
+        size_t i = (size_t)y * S + x;
+        r[i] = c.r * al + r[i] * (1 - al);
+        g[i] = c.g * al + g[i] * (1 - al);
+        b[i] = c.b * al + b[i] * (1 - al);
+        a[i] = al + a[i] * (1 - al);
+    }
+    void Blit(const TextMask& m, int ox, int oy, Rgb c) {
+        for (int y = 0; y < m.h; y++)
+            for (int x = 0; x < m.w; x++) Put(ox + x, oy + y, c, m.a[(size_t)y * m.w + x] / 255.f);
+    }
+    HICON Icon() const {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = S;
+        bi.bmiHeader.biHeight = -S;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC dc = GetDC(nullptr);
+        HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, dc);
+        auto* p = static_cast<DWORD*>(bits);
+        for (int i = 0; i < S * S; i++) {
+            float al = a[i];
+            BYTE A = (BYTE)std::lround(al * 255);
+            auto un = [&](float v) { return (BYTE)std::clamp<long>(al > 0 ? std::lround(v / al) : 0, 0, 255); };
+            p[i] = ((DWORD)A << 24) | ((DWORD)un(r[i]) << 16) | ((DWORD)un(g[i]) << 8) | un(b[i]);  // straight alpha
+        }
+        HBITMAP mask = CreateBitmap(S, S, 1, 1, nullptr);
+        HDC mdc = CreateCompatibleDC(nullptr);
+        HGDIOBJ o = SelectObject(mdc, mask);
+        PatBlt(mdc, 0, 0, S, S, BLACKNESS);
+        SelectObject(mdc, o);
+        DeleteDC(mdc);
+        ICONINFO ii{ TRUE, 0, 0, mask, color };
+        HICON icon = CreateIconIndirect(&ii);
+        DeleteObject(mask);
+        DeleteObject(color);
+        return icon;
+    }
+};
+
+// Coverage of a rounded rectangle at pixel (x, y), sampled 4 x 4 for smooth edges.
+float RoundRectCover(int x, int y, float l, float t, float rr, float bb, float rad) {
+    int hits = 0;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
+            if (px < l || px > rr || py < t || py > bb) continue;
+            float cx = std::clamp(px, l + rad, rr - rad), cy = std::clamp(py, t + rad, bb - rad);
+            float dx = px - cx, dy = py - cy;
+            if (dx * dx + dy * dy <= rad * rad) hits++;
+        }
+    return hits / 16.f;
+}
+
+// A device symbol alone, or the number alone (the two icons of TrayLook::Pair), as large as fits.
+HICON RenderSolo(const std::wstring& text, bool symbol, Rgb c, bool dim) {
+    const int S = TrayIconSize();
+    TrayCanvas cv(S, dim);
+    // Digits: 1-2 of them are fitted to the height "88" can have, so 5, 42 and 100 look like one size as far
+    // as 16 px allows (100 needs the full width and may still come out a little smaller).
+    int maxH = S;
+    if (!symbol) {
+        TextMask ref = FitText(L"88", false, S, S * 3 / 4);
+        maxH = ref.h > 0 ? ref.h : S * 3 / 4;
+    }
+    TextMask m = FitText(text, symbol, S, maxH);
+    cv.Blit(m, (S - m.w) / 2, (S - m.h) / 2, c);
+    return cv.Icon();
+}
+
+// The device symbol with the number under it, the number about a third of the height.
+HICON RenderOverNumber(wchar_t glyph, const std::wstring& number, Rgb c, bool dim) {
+    const int S = TrayIconSize();
+    const int numH = std::max(5, (S * 38 + 50) / 100);
+    const int gap = std::max(1, S / 16);
+    const int symH = S - numH - gap;
+    TrayCanvas cv(S, dim);
+    TextMask sym = FitText(std::wstring(1, glyph), true, S, symH);
+    TextMask num = FitText(number, false, S, numH);
+    cv.Blit(sym, (S - sym.w) / 2, (symH - sym.h) / 2, c);
+    cv.Blit(num, (S - num.w) / 2, S - num.h, c);
+    return cv.Icon();
+}
+
+// The device symbol with a small Windows 11 style battery under it (about a quarter of the height):
+// a rounded outline with a nub on the right and a rounded fill that follows the level, all in one colour.
+HICON RenderOverBar(wchar_t glyph, int pct, Rgb c, bool dim) {
+    const int S = TrayIconSize();
+    const int barH = std::max(5, (S + 2) / 4);  // at 16 px a 4 px battery is outline only, no room for the fill
+    const int gap = std::max(1, S / 12);
+    const int symH = S - barH - gap;
+    TrayCanvas cv(S, dim);
+    TextMask sym = FitText(std::wstring(1, glyph), true, S, symH);
+    cv.Blit(sym, (S - sym.w) / 2, (symH - sym.h) / 2, c);
+    const float stroke = std::max(1.f, S / 20.f);
+    const float nubW = std::max(1.f, S / 16.f);
+    const float top = (float)(S - barH), bottom = (float)S;
+    const float left = 0.5f, right = S - nubW - 0.5f;
+    const float rad = (bottom - top) / 2.5f;
+    // A gap between outline and fill only where there are pixels for it (large icons); at 16-20 px the
+    // fill touches the outline, else it is too thin to see.
+    const float inset = stroke + (S >= 24 ? std::max(0.75f, S / 32.f) : 0.f);
+    const float level = pct < 0 ? 0.f : std::clamp(pct, 0, 100) / 100.f;
+    const float fillRight = left + inset + (right - left - 2 * inset) * level;
+    for (int y = S - barH; y < S; y++)
+        for (int x = 0; x < S; x++) {
+            float outer = RoundRectCover(x, y, left, top, right, bottom, rad);
+            float inner = RoundRectCover(x, y, left + stroke, top + stroke, right - stroke, bottom - stroke,
+                                         std::max(0.f, rad - stroke));
+            cv.Put(x, y, c, outer - inner);  // the outline
+            if (level > 0)
+                cv.Put(x, y, c, RoundRectCover(x, y, left + inset, top + inset, std::max(left + inset + 0.5f, fillRight),
+                                               bottom - inset, std::max(0.f, rad - inset)));
+            // the nub: a short rounded stub on the right, a third of the bar's height
+            float nt = top + (bottom - top) / 3, nb = bottom - (bottom - top) / 3;
+            cv.Put(x, y, c, RoundRectCover(x, y, right, nt, right + nubW, nb, nubW / 2));
+        }
+    return cv.Icon();
+}
+
 // ---- tray management --------------------------------------------------------------------------
 
 void CopyTip(wchar_t* dst, size_t cap, const std::wstring& s) {
@@ -890,6 +1108,7 @@ void ApplyEntry(TrayEntry& e) {
     bool visible = !g_useWidget && !IsEntryHidden(e) && (s.connected || g_showDisconnectedDevices);
     if (!visible) {
         if (e.added) { TrayDelete(e.uid); e.added = false; }
+        if (e.added2) { TrayDelete(e.uid2); e.added2 = false; }
         return;
     }
     // Never display an old percentage as a live reading for an explicitly offline device.
@@ -900,17 +1119,41 @@ void ApplyEntry(TrayEntry& e) {
     Accent accent = AccentFor(s);
     std::wstring sig = std::to_wstring(shown) + (charging ? L"c" : L"") + (dim ? L"d" : L"") + (g_lightTaskbar ? L"l" : L"k") +
                        L"a" + std::to_wstring((int)accent) + (s.connected ? L"|on" : L"|off") +
-                       (g_trayDeviceIcons ? L"|g" + std::to_wstring((int)s.kind) + (s.via == L"Bluetooth" ? L"b" : L"") : L"");
-    if (sig != e.iconSig || !e.icon) {
+                       L"|g" + std::to_wstring((int)s.kind) + (s.via == L"Bluetooth" ? L"b" : L"") +
+                       L"|L" + std::to_wstring((int)g_trayLook) + L"|S" + std::to_wstring(TrayIconSize());
+    const TrayLook look = g_trayLook;
+    const bool pair = look == TrayLook::Pair && s.connected;
+    const wchar_t glyph = widget::DeviceGlyph(s.kind, s.via == L"Bluetooth");
+    const std::wstring number = shown < 0 ? L"?" : std::to_wstring(shown);
+    if (sig != e.iconSig || !e.icon || (pair && !e.icon2)) {
         if (e.icon) DestroyIcon(e.icon);
-        e.icon = s.connected ? IconFor(shown, charging, dim, accent,
-                                       g_trayDeviceIcons ? widget::DeviceGlyph(s.kind, s.via == L"Bluetooth") : 0)
-                             : RenderIcon(L"\u00D7", -1, Foreground(), Foreground(), true);
+        if (e.icon2) { DestroyIcon(e.icon2); e.icon2 = nullptr; }
+        const Rgb fg = Foreground();
+        if (!s.connected) {
+            e.icon = RenderIcon(L"\u00D7", -1, fg, fg, true);
+        } else if (look == TrayLook::Pair) {
+            e.icon = RenderSolo(std::wstring(1, glyph), true, fg, dim);
+            e.icon2 = RenderSolo(number, false, fg, dim);
+        } else if (look == TrayLook::OverNumber) {
+            e.icon = RenderOverNumber(glyph, number, fg, dim);
+        } else if (look == TrayLook::OverBar) {
+            e.icon = RenderOverBar(glyph, shown, fg, dim);
+        } else {
+            e.icon = IconFor(shown, charging, dim, accent, look == TrayLook::DeviceIcon ? glyph : 0);
+        }
         e.iconSig = sig;
     }
     std::wstring tip = DisplayName(e) + L"\n" + StatusText(e);
 
+    // Pair: the symbol first and then the number, so the shell places them in that order.
     e.added = TrayShow(e.added, e.uid, e.icon, tip);
+    if (pair) {
+        if (!e.uid2) e.uid2 = StableId(e.st.key + L"|number");
+        e.added2 = TrayShow(e.added2, e.uid2, e.icon2, tip);
+    } else if (e.added2) {
+        TrayDelete(e.uid2);
+        e.added2 = false;
+    }
 }
 
 int KindOrder(DeviceKind k) {  // default order: headset first, then mouse, ...
@@ -1160,7 +1403,9 @@ void OnResults(std::vector<DeviceStatus>& results) {
         }
         if (!seen.count(it->first) && !inGrace) {
             if (it->second.added) TrayDelete(it->second.uid);
+            if (it->second.added2) TrayDelete(it->second.uid2);
             if (it->second.icon) DestroyIcon(it->second.icon);
+            if (it->second.icon2) DestroyIcon(it->second.icon2);
             it = g_entries.erase(it);
         } else {
             ++it;
@@ -1263,7 +1508,7 @@ void SetDimSleeping(bool on) {
 
 void ReAddAll() {
     g_placeholder = false;
-    for (auto& [k, e] : g_entries) { e.added = false; ApplyEntry(e); }
+    for (auto& [k, e] : g_entries) { e.added = false; e.added2 = false; ApplyEntry(e); }
     UpdatePlaceholder();
 }
 
@@ -1638,11 +1883,18 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
         AppendMenuW(sub, MF_STRING, ID_STYLE_RING, T(L"Ring"));
         AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_ICON, T(L"Tray (device icon)"));
         AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_PERCENT, T(L"Tray (battery percentage)"));
-        UINT checked = !g_wantWidget                           ? (g_trayDeviceIcons ? ID_STYLE_TRAY_ICON : ID_STYLE_TRAY_PERCENT)
+        AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_PAIR, T(L"Tray (two icons: device, then percentage)"));
+        AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_OVER_NUMBER, T(L"Tray (device icon over percentage)"));
+        AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_OVER_BAR, T(L"Tray (device icon over battery bar)"));
+        UINT trayChecked = g_trayLook == TrayLook::DeviceIcon ? ID_STYLE_TRAY_ICON
+                         : g_trayLook == TrayLook::Pair       ? ID_STYLE_TRAY_PAIR
+                         : g_trayLook == TrayLook::OverNumber ? ID_STYLE_TRAY_OVER_NUMBER
+                         : g_trayLook == TrayLook::OverBar    ? ID_STYLE_TRAY_OVER_BAR : ID_STYLE_TRAY_PERCENT;
+        UINT checked = !g_wantWidget                           ? trayChecked
                      : g_widgetStyle == widget::Style::CompactPercent ? ID_STYLE_COMPACT_PERCENT
                      : g_widgetStyle == widget::Style::CompactBar ? ID_STYLE_COMPACT_BAR
                      : g_widgetStyle == widget::Style::Ring    ? ID_STYLE_RING : ID_STYLE_ICON;
-        CheckMenuRadioItem(sub, ID_STYLE_ICON, ID_STYLE_TRAY_PERCENT, checked, MF_BYCOMMAND);
+        CheckMenuRadioItem(sub, ID_STYLE_ICON, ID_STYLE_TRAY_OVER_BAR, checked, MF_BYCOMMAND);
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         // Offered once MyDockFinder is running, or while it is chosen.
         if (g_myFinder || widget::HasMyFinder())
@@ -1898,11 +2150,21 @@ void RunMenuCommand(UINT cmd, const MenuContext& ctx) {
             break;
         case ID_STYLE_TRAY_ICON:
         case ID_STYLE_TRAY_PERCENT:
-            g_trayDeviceIcons = cmd == ID_STYLE_TRAY_ICON;
-            SaveBoolSetting(L"TrayDeviceIcons", g_trayDeviceIcons);
+        case ID_STYLE_TRAY_PAIR:
+        case ID_STYLE_TRAY_OVER_NUMBER:
+        case ID_STYLE_TRAY_OVER_BAR: {
+            g_trayLook = cmd == ID_STYLE_TRAY_ICON         ? TrayLook::DeviceIcon
+                       : cmd == ID_STYLE_TRAY_PAIR         ? TrayLook::Pair
+                       : cmd == ID_STYLE_TRAY_OVER_NUMBER  ? TrayLook::OverNumber
+                       : cmd == ID_STYLE_TRAY_OVER_BAR     ? TrayLook::OverBar : TrayLook::Percent;
+            g_trayDeviceIcons = g_trayLook == TrayLook::DeviceIcon;
+            SaveBoolSetting(L"TrayDeviceIcons", g_trayDeviceIcons);  // what the original app reads
+            DWORD v = (DWORD)g_trayLook;
+            RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"TrayLook", REG_DWORD, &v, sizeof(v));
             for (auto& [k, e] : g_entries) ApplyEntry(e);  // already in the tray: redraw the icons now
             SetMode(false);
             break;
+        }
         case ID_MODE_MYFINDER:
             g_myFinder = !g_myFinder;
             SaveBoolSetting(L"MyFinderWidget", g_myFinder);
@@ -1974,6 +2236,7 @@ bool KeepsMenuOpen(UINT id) {
         case ID_PERCENT_SIGN: case ID_CONNECTION_ICONS: case ID_MAKE_ROOM:
         case ID_PLACE_AUTO: case ID_PLACE_TOP: case ID_PLACE_TRAY: case ID_PLACE_BOTTOM: case ID_FAR_LEFT: case ID_BEFORE_APPS:
         case ID_STYLE_ICON: case ID_STYLE_COMPACT_PERCENT: case ID_STYLE_COMPACT_BAR: case ID_STYLE_RING: case ID_STYLE_TRAY_ICON: case ID_STYLE_TRAY_PERCENT:
+        case ID_STYLE_TRAY_PAIR: case ID_STYLE_TRAY_OVER_NUMBER: case ID_STYLE_TRAY_OVER_BAR:
         case ID_MODE_MYFINDER:
         case ID_AUTO_UPDATE:
         case ID_DEFAULT_ALERT_OFF: case ID_RESET_ALERT_OVERRIDES:
@@ -2320,7 +2583,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 case NIN_SELECT: {  // left click: that device's history (HIWORD(lp) = low 16 bits of its uid)
                     std::vector<std::wstring> hits;
                     for (const auto& [key, e] : g_entries)
-                        if (e.added && LOWORD(e.uid) == HIWORD(lp)) hits.push_back(key);
+                        if ((e.added && LOWORD(e.uid) == HIWORD(lp)) || (e.added2 && LOWORD(e.uid2) == HIWORD(lp)))
+                            hits.push_back(key);
                     if (hits.size() == 1) ShowHistory(hits[0]);
                     else ShowMenu();
                     break;
@@ -2428,7 +2692,9 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ShutdownDevices();
             for (auto& [k, e] : g_entries) {
                 if (e.added) TrayDelete(e.uid);
+                if (e.added2) TrayDelete(e.uid2);
                 if (e.icon) DestroyIcon(e.icon);
+                if (e.icon2) DestroyIcon(e.icon2);
             }
             if (g_placeholder) TrayDelete(PLACEHOLDER_ID);
             DeleteFileW(StatusSnapshotPath().c_str());  // so external tools see the app is gone right away
@@ -2713,6 +2979,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_trackEmpty = LoadTrackEmpty();
     g_runtimeWidget = LoadRuntimeWidget();
     g_trayDeviceIcons = LoadBoolSetting(L"TrayDeviceIcons", false);
+    {
+        DWORD v = 0, sz = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"TrayLook", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS &&
+            v <= (DWORD)TrayLook::OverBar)
+            g_trayLook = (TrayLook)v;
+        else
+            g_trayLook = g_trayDeviceIcons ? TrayLook::DeviceIcon : TrayLook::Percent;
+    }
     g_animateCharging = LoadBoolSetting(L"AnimateCharging", false);
     widget::SetAnimateCharging(g_animateCharging);
     g_widgetBackground = LoadWidgetBackground();
