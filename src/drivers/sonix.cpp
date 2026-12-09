@@ -91,8 +91,10 @@ BYTE Sum(const std::vector<BYTE>& b, size_t from, size_t n) {
     return (BYTE)(s & 0xFF);
 }
 
-// Returns the level byte, or -1 when the dongle did not answer.
-int QueryLevel(HidDev& d) {
+// Returns the level byte, or -1 when the dongle did not answer. Sets charging from a patched AK820 Pro
+// firmware (github.com/SergeyYashnik/ajazz-ak820-pro, BatteryPatch) that marks byte 5 with C1 and sets
+// byte 4 to 1 while the charger's CHRG pin is low; stock firmware leaves both 0.
+int QueryLevel(HidDev& d, bool& charging) {
     std::vector<BYTE> req(1 + kLen, 0);  // [0] = report id 0
     req[1] = 0x20;
     req[2] = 0x01;
@@ -107,6 +109,7 @@ int QueryLevel(HidDev& d) {
         int n = d.Read(r, left);  // report id 0 is stripped: r[0] is the first payload byte
         if (n < 0) return -1;
         if (n < 4 || r[0] != 0x20 || r[1] != 0x01 || r[2] != 0x00) continue;
+        charging = n >= 6 && r[5] == 0xC1 && r[4] == 1;
         return r[3];
     }
 }
@@ -239,9 +242,9 @@ void PollSonix(PollContext& ctx) {
             HidDev d;
             if (!d.Open(*c)) continue;
             // The first request can go unanswered while the 2.4 GHz link wakes up; retry once.
-            int level = QueryLevel(d);
-            if (level < 0) level = QueryLevel(d);
             bool charging = false;
+            int level = QueryLevel(d, charging);
+            if (level < 0) level = QueryLevel(d, charging);
             if (m.vid == 0x0C45 && level <= 0) {
                 int infoLevel = -1;
                 if (QueryDeviceInfo(d, infoLevel, charging)) level = infoLevel;
