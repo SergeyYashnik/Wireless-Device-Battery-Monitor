@@ -92,6 +92,7 @@ enum DeviceCmd : UINT {
 const wchar_t* kAppName = L"BatteryHub";
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t* kRunValue = L"WirelessBattery";
+const wchar_t* kStartupApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
 const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
 
@@ -584,8 +585,13 @@ void SetAutostart(bool on) {
     if (on) {
         std::wstring v = L"\"" + ExePath() + L"\"";
         RegSetValueExW(k, kRunValue, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+        // Mark it enabled in Startup apps too: some Windows 11 builds skip Run entries that have no
+        // StartupApproved value (02 = enabled).
+        const BYTE approved[12] = { 2 };
+        RegSetKeyValueW(HKEY_CURRENT_USER, kStartupApprovedKey, kRunValue, REG_BINARY, approved, sizeof(approved));
     } else {
         RegDeleteValueW(k, kRunValue);
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kStartupApprovedKey, kRunValue);
     }
     RegCloseKey(k);
 }
