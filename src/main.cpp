@@ -65,15 +65,11 @@ constexpr DWORD POLL_SECONDS[] = { 30, 60, 120, 300, 600, 900, 1800, 3600 };
 constexpr int LOW_BATTERY = 20;
 constexpr UINT PLACEHOLDER_ID = 1;
 constexpr UINT ALERT_ICON_ID = 2;
-// "After the ^": blank tray icons with these ids (kept the same, so the user pins them only once) reserve room
-// right of the hidden-icons arrow, and the strip is drawn over them.
-constexpr UINT RESERVE_ID_FIRST = 0x7FFF0010;
-constexpr int RESERVE_MAX = 8;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_SUPPORT, ID_REPORT,
     ID_BRAND_COLORS, ID_SHOW_DISCONNECTED, ID_RECORD_HISTORY, ID_DIM_SLEEPING,
-    ID_TRAY_WHEN_EMPTY, ID_MAKE_ROOM, ID_FAR_LEFT, ID_PERCENT_SIGN, ID_BEFORE_APPS, ID_CONNECTION_ICONS, ID_KEEP_MOUSE_LAST_KNOWN, ID_SHORT_RUNTIME_ALERT, ID_HOVER_CHART, ID_ANIMATE_CHARGING, ID_TRACK_SINCE, ID_TRACK_AWAKE, ID_TRACK_EMPTY, ID_RUNTIME_WIDGET, ID_MODE_MYFINDER, ID_CHARGED_ALERT, ID_TIERED_ALERTS, ID_DASHBOARD, ID_AFTER_CHEVRON,
+    ID_TRAY_WHEN_EMPTY, ID_MAKE_ROOM, ID_FAR_LEFT, ID_PERCENT_SIGN, ID_BEFORE_APPS, ID_CONNECTION_ICONS, ID_KEEP_MOUSE_LAST_KNOWN, ID_SHORT_RUNTIME_ALERT, ID_HOVER_CHART, ID_ANIMATE_CHARGING, ID_TRACK_SINCE, ID_TRACK_AWAKE, ID_TRACK_EMPTY, ID_RUNTIME_WIDGET, ID_MODE_MYFINDER, ID_CHARGED_ALERT, ID_TIERED_ALERTS, ID_DASHBOARD,
     ID_CLEAR_ALL_HISTORY, ID_RESET_ALERT_OVERRIDES,  // "Default battery alert" and "Clear all battery history"
     ID_PLACE_AUTO, ID_PLACE_TOP, ID_PLACE_TRAY, ID_PLACE_BOTTOM,  // "Position on a vertical taskbar"
     ID_STYLE_ICON, ID_STYLE_COMPACT_PERCENT, ID_STYLE_COMPACT_BAR, ID_STYLE_RING, ID_STYLE_TRAY_ICON, ID_STYLE_TRAY_PERCENT,  // "Battery style"
@@ -140,9 +136,6 @@ const int POSITION_OFFSETS[] = { 0, 40, 80, 120, 160, 200 };
 widget::VerticalPlace g_verticalPlace = widget::VerticalPlace::Auto;  // column position on a left / right taskbar
 bool g_farLeft = false;      // widget at the left end of the taskbar instead of next to the clock (menu option)
 bool g_beforeApps = false;   // widget just left of the taskbar apps (menu option, PR #760)
-bool g_afterChevron = false; // widget right of the hidden-icons arrow, over blank pinned tray icons (menu option)
-int g_reserveAdded = 0;      // blank tray icons RESERVE_ID_FIRST.. the shell has
-HICON g_blankIcon = nullptr;
 bool g_keepMouseLastKnown = false;  // with "Hide last known", still show mice (menu option, PR #1422)
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
 std::atomic<DWORD> g_pollIntervalMs{ 60 * 1000 };  // set from the menu, read by the worker thread
@@ -552,8 +545,6 @@ bool LoadFarLeft() { return LoadBoolSetting(L"WidgetFarLeft", false); }
 void SaveFarLeft(bool on) { SaveBoolSetting(L"WidgetFarLeft", on); }
 bool LoadBeforeApps() { return LoadBoolSetting(L"WidgetBeforeApps", false); }
 void SaveBeforeApps(bool on) { SaveBoolSetting(L"WidgetBeforeApps", on); }
-bool LoadAfterChevron() { return LoadBoolSetting(L"WidgetAfterChevron", false); }
-void SaveAfterChevron(bool on) { SaveBoolSetting(L"WidgetAfterChevron", on); }
 bool LoadBrandColors() { return LoadBoolSetting(L"BrandColors", false); }
 void SaveBrandColors(bool on) { SaveBoolSetting(L"BrandColors", on); }
 bool LoadTrackSince() { return LoadBoolSetting(L"TrackSinceCharge", false); }
@@ -1181,42 +1172,6 @@ void OnResults(std::vector<DeviceStatus>& results) {
     memory_trim::Soon();  // the poll (HID, Bluetooth, drivers) is done: give its pages back until the next one
 }
 
-// A fully transparent tray icon, the room the strip is drawn over in "After the ^" mode.
-HICON BlankIcon() {
-    int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = cx;
-    bi.bmiHeader.biHeight = -cy;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HDC dc = GetDC(nullptr);
-    HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);  // zero-filled: alpha 0
-    ReleaseDC(nullptr, dc);
-    std::vector<BYTE> ones((size_t)((cx + 15) / 16 * 2) * cy, 0xFF);
-    HBITMAP mask = CreateBitmap(cx, cy, 1, 1, ones.data());
-    ICONINFO ii{ TRUE, 0, 0, mask, color };
-    HICON icon = CreateIconIndirect(&ii);
-    DeleteObject(color);
-    DeleteObject(mask);
-    return icon;
-}
-
-// Keeps as many blank tray icons as the strip needs in "After the ^" mode, and none otherwise.
-void UpdateTrayReserve() {
-    int want = g_useWidget && g_afterChevron && !g_emptyToTray
-                   ? std::clamp(widget::TrayReserveWanted(), 2, RESERVE_MAX) : 0;
-    if (want && !g_blankIcon) g_blankIcon = BlankIcon();
-    while (g_reserveAdded < want && TrayShow(false, RESERVE_ID_FIRST + g_reserveAdded, g_blankIcon, L"BatteryHub"))
-        ++g_reserveAdded;
-    while (g_reserveAdded > want) TrayDelete(RESERVE_ID_FIRST + --g_reserveAdded);
-    std::vector<UINT> uids;
-    for (int i = 0; i < g_reserveAdded; ++i) uids.push_back(RESERVE_ID_FIRST + i);
-    widget::SetTrayReserve(g_hwnd, uids);
-}
-
 bool NothingShown() {
     for (const auto& [k, e] : g_entries)
         if (IsShown(e)) return false;
@@ -1255,7 +1210,6 @@ void Reconcile() {
         }
         if (anyAdded == g_placeholder) UpdatePlaceholder();
     }
-    UpdateTrayReserve();
 }
 
 void SetMode(bool useWidget) {
@@ -1382,12 +1336,6 @@ void SetFarLeft(bool on) {
     g_farLeft = on;
     SaveFarLeft(on);
     widget::SetFarLeft(on);
-}
-
-void SetAfterChevron(bool on) {
-    g_afterChevron = on;
-    SaveAfterChevron(on);
-    Reconcile();
 }
 
 void SetBrandColors(bool on) {
@@ -1739,8 +1687,6 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
         AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(sub, f | (g_farLeft ? MF_CHECKED : 0), ID_FAR_LEFT, T(L"At the left end of the taskbar"));
         AppendMenuW(sub, f | (g_beforeApps ? MF_CHECKED : 0), ID_BEFORE_APPS, T(L"Just before the taskbar apps"));
-        AppendMenuW(sub, f | (g_afterChevron ? MF_CHECKED : 0), ID_AFTER_CHEVRON,
-                    T(L"After the hidden-icons arrow (pin the blank BatteryHub tray icons)"));
         AppendMenuW(sub, f | (g_makeRoom ? MF_CHECKED : 0), ID_MAKE_ROOM, T(L"Make room for other taskbar widgets"));
         // Left / right taskbar: choose where the column sits.
         bool vertical = widget::Vertical();
@@ -1941,11 +1887,6 @@ void RunMenuCommand(UINT cmd, const MenuContext& ctx) {
             if (!g_beforeApps && g_farLeft) SetFarLeft(false);
             SetBeforeApps(!g_beforeApps);
             break;
-        case ID_AFTER_CHEVRON:  // the left spots would move the strip away from the blank icons
-            if (!g_afterChevron && g_farLeft) SetFarLeft(false);
-            if (!g_afterChevron && g_beforeApps) SetBeforeApps(false);
-            SetAfterChevron(!g_afterChevron);
-            break;
         case ID_STYLE_ICON:
         case ID_STYLE_COMPACT_PERCENT:
         case ID_STYLE_COMPACT_BAR:
@@ -2032,7 +1973,6 @@ bool KeepsMenuOpen(UINT id) {
         case ID_RUNTIME_WIDGET: case ID_WIDGET_BACKGROUND: case ID_MONITOR_ALL: case ID_MONITOR_MAIN: case ID_BRAND_COLORS:
         case ID_PERCENT_SIGN: case ID_CONNECTION_ICONS: case ID_MAKE_ROOM:
         case ID_PLACE_AUTO: case ID_PLACE_TOP: case ID_PLACE_TRAY: case ID_PLACE_BOTTOM: case ID_FAR_LEFT: case ID_BEFORE_APPS:
-        case ID_AFTER_CHEVRON:
         case ID_STYLE_ICON: case ID_STYLE_COMPACT_PERCENT: case ID_STYLE_COMPACT_BAR: case ID_STYLE_RING: case ID_STYLE_TRAY_ICON: case ID_STYLE_TRAY_PERCENT:
         case ID_MODE_MYFINDER:
         case ID_AUTO_UPDATE:
@@ -2361,7 +2301,6 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         widget::Destroy();
         g_useWidget = false;
         g_alertIconAdded = false;
-        g_reserveAdded = 0;  // the new Explorer has none of our blank icons; Reconcile adds them again
         KillTimer(g_hwnd, TIMER_ALERT_ICON);
         ReAddAll();
         Reconcile();
@@ -2492,7 +2431,6 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (e.icon) DestroyIcon(e.icon);
             }
             if (g_placeholder) TrayDelete(PLACEHOLDER_ID);
-            while (g_reserveAdded > 0) TrayDelete(RESERVE_ID_FIRST + --g_reserveAdded);
             DeleteFileW(StatusSnapshotPath().c_str());  // so external tools see the app is gone right away
             PostQuitMessage(0);
             return 0;
@@ -2784,7 +2722,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_makeRoom = LoadMakeRoom();
     widget::SetMakeRoom(g_makeRoom);
     g_farLeft = LoadFarLeft();
-    g_afterChevron = LoadAfterChevron();
     g_pollIntervalMs = LoadPollSeconds() * 1000;
     g_showPercentSign = LoadShowPercentSign();
     widget::SetShowPercentSign(g_showPercentSign);

@@ -98,13 +98,6 @@ struct MonitorOption {
 int FindMonitor(const std::vector<std::wstring>& ids, const std::wstring& choice);
 // The monitors other than the main one that have a horizontal taskbar (empty with one monitor).
 std::vector<MonitorOption> OtherMonitors();
-// After the hidden-icons arrow (^) on a Windows 11 taskbar: the app keeps blank tray icons (`uids` of
-// `owner`), the user pins them to the taskbar, and the strip is drawn over them, so it sits right of the ^
-// instead of left of the whole notification area. Empty `uids` turns this off. While the blank icons are
-// still in the overflow, the strip stays in its usual place.
-void SetTrayReserve(HWND owner, const std::vector<UINT>& uids);
-// How many blank tray icons the strip needs to fit over (at least 1 while the mode is on).
-int TrayReserveWanted();
 // Re-checks the taskbar layout and moves the widget if needed; call about once a second.
 // Returns false when the taskbar it was attached to is gone.
 bool Reposition();
