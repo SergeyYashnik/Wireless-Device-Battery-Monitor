@@ -10,6 +10,7 @@
 #include "i18n.h"
 
 #include <uiautomation.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -30,6 +31,11 @@ bool g_makeRoom = true;  // step past other apps' widgets in the taskbar instead
 widget::VerticalPlace g_place = widget::VerticalPlace::Auto;  // where the column sits on such a taskbar (menu option)
 bool g_farLeft;     // at the left end of the taskbar instead of next to the clock (menu option)
 bool g_beforeApps;  // just left of Start / the first task button, centred taskbar (menu option, PR #760)
+// After the ^ (menu option): the blank tray icons the strip covers, their owner, and how many it needs.
+HWND g_reserveOwner = nullptr;
+std::vector<UINT> g_reserveUids;
+int g_reserveSlot = 0;    // width of one tray icon slot, measured from the blank icons (0 = not yet)
+int g_reserveWanted = 1;
 std::vector<WidgetItem> g_items;
 std::wstring g_tipText;
 RECT g_lastTray{}, g_lastBar{}, g_lastWidgets{};
@@ -2395,6 +2401,13 @@ void SetFarLeft(bool on) {
     ApplyLeftSpot();
 }
 
+void SetTrayReserve(HWND owner, const std::vector<UINT>& uids) {
+    g_reserveOwner = owner;
+    g_reserveUids = uids;
+}
+
+int TrayReserveWanted() { return std::max(1, g_reserveWanted); }
+
 void SetBeforeApps(bool on) {
     g_beforeApps = on;
     ApplyLeftSpot();
@@ -2665,8 +2678,40 @@ bool Reposition() {
         left = fp.x;
     }
 
+    // After the ^ (menu option): sit over the blank tray icons the app keeps, once the user has pinned them
+    // to this taskbar. Each icon must be on the bar, side by side and not overlapping: an icon still in the
+    // overflow can report the arrow's own rectangle, which the strip must not cover.
+    bool overReserve = false;
+    if (!rtl && !atFarLeft && g_reserveOwner && !g_reserveUids.empty()) {
+        std::vector<RECT> rects;
+        for (UINT uid : g_reserveUids) {
+            NOTIFYICONIDENTIFIER nii{ sizeof(nii) };
+            nii.hWnd = g_reserveOwner;
+            nii.uID = uid;
+            RECT r{};
+            if (FAILED(Shell_NotifyIconGetRect(&nii, &r)) || r.right <= r.left || r.bottom <= r.top) continue;
+            g_reserveSlot = r.right - r.left;
+            if (r.top >= bar.top - Px(2) && r.bottom <= bar.bottom + Px(2) && r.left >= bar.left && r.right <= bar.right)
+                rects.push_back(r);
+        }
+        if (g_reserveSlot > 0) g_reserveWanted = std::max(1, (int)((g_size.cx + Px(4) + g_reserveSlot - 1) / g_reserveSlot));
+        bool pinned = rects.size() == g_reserveUids.size() && rects.size() >= 2;
+        if (pinned) {
+            std::sort(rects.begin(), rects.end(), [](const RECT& a, const RECT& b) { return a.left < b.left; });
+            for (size_t i = 1; i < rects.size() && pinned; ++i)
+                if (rects[i].left < rects[i - 1].right - Px(2)) pinned = false;  // same spot: not really on the bar
+        }
+        if (pinned) {
+            POINT rp{ rects.front().left, bar.top };
+            ScreenToClient(g_taskbar, &rp);
+            int width = rects.back().right - rects.front().left;
+            left = rp.x + (width - g_size.cx) / 2;
+            overReserve = true;
+        }
+    }
+
     // Windows 10: Explorer re-expands the task buttons on its own layout passes; narrow them again.
-    if (!atFarLeft && g_rebar && IsWindow(g_rebar)) {
+    if (!atFarLeft && !overReserve && g_rebar && IsWindow(g_rebar)) {
         RECT rr;
         GetWindowRect(g_rebar, &rr);
         POINT tl{ rtl ? rr.right : rr.left, rr.top };
